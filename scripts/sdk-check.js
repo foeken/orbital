@@ -3572,6 +3572,32 @@ async function main() {
     console.log('ok  agent assignment: stored in settings, off the document, subscribed while assigned');
   }
 
+  // A handed-over node Tana no longer has is let go of (main/documents.js forgetGoneAgent): a deleted node a stored agent task
+  // still named was subscribed on every launch and used up a whole unavailable budget each time (2026-12-14). Only once the
+  // graph agrees there is no such node, and only for a failure that says the document is missing.
+  {
+    const backend = mainHelpers(), cache = require('../db'); cache.open(':memory:');
+    const settings = backend.settings, GONE = 'tana:text:' + ulid(), ALIVE = 'tana:text:' + ulid(), THREAD = '01a0b355-2197-7311-b576-ff4bd9c8901e';
+    let graphDown = false;
+    backend.testRuntime({ me: { userUri: ME }, client: { graph: { listNodes: async (p) => { if (graphDown) throw new Error('unavailable'); return { nodes: (p.nodeIds || []).filter((id) => id === ALIVE).map((id) => ({ id })) }; } } } });
+    settings.set('codex', [GONE, ALIVE]);
+    settings.set('codexPrompt', { [GONE]: 'Do the gone thing', [ALIVE]: 'Do the live thing' });
+    settings.set('codexTask', { [GONE]: { agent: 'codex', taskId: THREAD }, [ALIVE]: { agent: 'codex', taskId: THREAD } });
+    const unavailable = (id) => new Error('document unavailable: ' + id);
+    assert.equal(await backend.forgetGoneAgent(GONE, new Error('the operation timed out')), false, 'a failure that is not a missing document drops nothing');
+    graphDown = true;
+    await assert.rejects(backend.forgetGoneAgent(GONE, unavailable(GONE)), /unavailable/, 'nor does one the graph cannot confirm');
+    graphDown = false;
+    assert.equal(await backend.forgetGoneAgent(ALIVE, unavailable(ALIVE)), false, 'a node the graph still has keeps its task, whatever its subscribe said');
+    assert.deepEqual(settings.get('codex'), [GONE, ALIVE], 'so far nothing is let go');
+    assert.equal(await backend.forgetGoneAgent(GONE, unavailable(GONE)), true);
+    assert.deepEqual([settings.get('codex'), Object.keys(settings.get('codexPrompt')), Object.keys(settings.get('codexTask'))], [[ALIVE], [ALIVE], [ALIVE]],
+      'a node the graph has no more lets go of its mark, its request and its task link, and the next launch does not ask for it');
+    assert.equal(await backend.forgetGoneAgent('tana:text:' + ulid(), unavailable('x')), false, 'a node no agent was handed is not this one\'s to touch');
+    for (const key of ['codex', 'codexPrompt', 'codexTask']) settings.set(key, undefined);
+    console.log('ok  a handed-over node Tana no longer has lets go of its agent task');
+  }
+
   // Which agents there are, which are on, and which task each node became (main/agent.js).
   {
     const backend = mainHelpers(), cache = require('../db'); cache.open(':memory:');

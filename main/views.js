@@ -8,7 +8,7 @@ const { liveTrigger, parseQuery, searchParams, needsTypes, viewParams, excludedT
 const { readSearch, searchDisplay, searchSort, setSearchQuery, setSearchView, rowLimit } = require('../sdk/node');
 const { DOC_URI, LIVE_ROWS, NOT_CONNECTED, S, VIEWS, deletedNodes, docStates, errText, idKind, inboxFrom, handedAt, isDeleted, isMcp, memberTitle, now, pageOf, reading, truncatedViews, typeTitles, redoStack, report, scheduleRefresh, send, setStatus, subscribed, undoStack, visibleGraphNodes } = require('./state');
 const { graphRow, members, rememberNodeHue, resolveMeetings, resolveTypes, toNode, typesByTitle } = require('./rows');
-const { agentIds, createDocument, creatorOf, document, forgetOwners, historyIds, isLiveRef, mut, op, notifySilencedIds, notifyWatchedIds, onChange, pruneSeen, releaseOnDemand, reliveRefs, subscribe, workflowTypes } = require('./documents');
+const { agentIds, forgetGoneAgent, createDocument, creatorOf, document, forgetOwners, historyIds, isLiveRef, mut, op, notifySilencedIds, notifyWatchedIds, onChange, pruneSeen, releaseOnDemand, reliveRefs, subscribe, workflowTypes } = require('./documents');
 const { watchedPages, withSearchHeads } = require('./related');
 const presence = require('./presence');
 const { tellSidebars } = require('./pins');
@@ -279,7 +279,8 @@ async function start() {
   // Watched nodes are live from boot, listed or not: a deleted or unreachable one is simply not watched any more. What
   // this app deleted is known before any of them is asked for (the in-memory set starts empty on every launch).
   for (const { id } of db.deletedList(1000)) deletedNodes.add(id);
-  for (const id of new Set([...notifyWatchedIds(), ...agentIds()])) S.client.sync.subscribe(id).catch(() => {});
+  // a handed-over node Tana no longer has is let go of, once the graph agrees (main/documents.js forgetGoneAgent)
+  for (const id of new Set([...notifyWatchedIds(), ...agentIds()])) S.client.sync.subscribe(id).catch((e) => forgetGoneAgent(id, e).catch(() => {}));
   watchInbox().catch(report); // new Inbox tasks, pushed by Tana as they land
   watchMine().catch(report); // the tasks you made for others, which the watch rule follows
   await refresh();

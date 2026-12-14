@@ -11,6 +11,7 @@ const { DOC_URI, KINDS, LIVE_ROWS, NOT_CONNECTED, PLAIN_KINDS, S, TAG, deletedNo
 const { eventMeta, graphRow, hueOf, hueWithType, kindRow, memberRow, members, nodeTag, plainRow, rememberNodeHue, rememberType, resolveHue, resolveTypes, toNode, typeTag, typeUriOf } = require('./rows');
 const settings = require('./settings');
 const mcpServer = require('./mcp-server'); // the "Agent status" line, as the phones write it too
+const agent = require('./agent'); // which task a handed-over node became (forgetGoneAgent)
 
 // Resolve native embeds without replacing the containing block identity or loading target content recursively.
 async function outlineWithReferences(doc) {
@@ -758,6 +759,19 @@ function dropAgentMark(id) {
   const prompts = codexPrompts();
   if (Object.hasOwn(prompts, id)) { const rest = { ...prompts }; delete rest[id]; settings.set('codexPrompt', rest); }
 }
+// A handed-over node Tana no longer has (deleted and purged, or no longer yours to open) lets go of its mark, its request
+// and its task link, the node itself untouched, as for an agent that is gone (main/agents/linked.js). main/views.js start
+// subscribes every handed-over node on launch, and a dead one used up a whole unavailable budget each time, about twenty
+// asks in the first minute (2026-12-14). Only when its subscribe failed for want of the document and the graph confirms it
+// has no such node, so a Tana that is slow or out of reach drops nothing.
+async function forgetGoneAgent(id, error) {
+  if (!/document (unavailable|not found)/.test(String(error && error.message)) || !agentIds().includes(id)) return false;
+  const { nodes = [] } = await S.client.graph.listNodes({ nodeIds: [id], limit: 1 });
+  if (nodes.length) return false;
+  dropAgentMark(id);
+  agent.clearTask(id);
+  return true;
+}
 // Unassigned: the Agent context block goes, with its status line, and any status line an older build left on its own
 const removeAgentContext = (id) => mut(id, (doc) => mcpServer.clearStatus(doc));
 async function setAgentMark(id, on, prompt, writeContext = true) {
@@ -1488,4 +1502,4 @@ const ipc = {
   'doc:link': (_e, id) => webLink(id),
 };
 
-module.exports = { writeGuards, refusedWrite, agentPrompt, dropAgentMark, forgetOwners, webLink, newChat, sendChat, discard, announcedEdits, rememberEdit, actionSystems, isLiveRef, reliveRefs, followSummary, outlineWithReferences, resolveReferences, chatOutline, customCreation, creationOptions, taskTypes, workflowTypes, createDocument, typeChoices, typeCandidates, typeList, setType, setTypeHue, discussWith, setField, defineField, addTypeField, info, setSensitive, sensitiveIds, subscribe, invalidateDeleted, onChange, notifyState, setNotify, notifyDefault, notifyOn, notifyWatchedIds, notifySilencedIds, pruneSeen, agentIds, setAgentMark, lastAgentStatus, agentStatus, creatorOf, document, op, historyIds, readOnDemand, releaseOnDemand, mut, mutTasks, moveBlock, referenceIn, documentAction, archivedTypes, history, linkShared, metaSig, accessContext, canWriteDoc, moveTarget, ipc };
+module.exports = { writeGuards, refusedWrite, agentPrompt, dropAgentMark, forgetGoneAgent, forgetOwners, webLink, newChat, sendChat, discard, announcedEdits, rememberEdit, actionSystems, isLiveRef, reliveRefs, followSummary, outlineWithReferences, resolveReferences, chatOutline, customCreation, creationOptions, taskTypes, workflowTypes, createDocument, typeChoices, typeCandidates, typeList, setType, setTypeHue, discussWith, setField, defineField, addTypeField, info, setSensitive, sensitiveIds, subscribe, invalidateDeleted, onChange, notifyState, setNotify, notifyDefault, notifyOn, notifyWatchedIds, notifySilencedIds, pruneSeen, agentIds, setAgentMark, lastAgentStatus, agentStatus, creatorOf, document, op, historyIds, readOnDemand, releaseOnDemand, mut, mutTasks, moveBlock, referenceIn, documentAction, archivedTypes, history, linkShared, metaSig, accessContext, canWriteDoc, moveTarget, ipc };
