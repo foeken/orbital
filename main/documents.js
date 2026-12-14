@@ -960,6 +960,7 @@ function onChange(docId, info) {
     const doc = S.client.sync.getDocument(docId);
     if (!doc) return;
     const n = readNode(doc), row = db.get(docId);
+    forgetChains(docId, n); // an owner moved or changed who may open it: the chains through it are asked for again
     if (isDeleted(n)) {
       invalidateDeleted(docId);
       return;
@@ -1042,6 +1043,40 @@ function forgetOwners(id) {
     if (readers && readers.delete(id) && !readers.size) { audienceReaders.delete(uri); ownerSigs.delete(uri); }
   }
   rowOwners.delete(id);
+}
+// Owner chains by owner, for doc:taskMeta's audience (sdk/node.js audienceMetadata asks for the owner's chain): every
+// row asked GetOwnerChain for itself, 142 calls at one launch and 83 again when a window's page reloaded (2026-12-14),
+// while the rows in one space or meeting share one chain. A chain is let go when a document on it moves or changes who
+// may open it (onChange above; the owners an audience reads are subscribed, #477), when the login changes, and after
+// ten minutes for an owner nothing holds subscribed any more. A failed ask is not kept. What a chain member looked like
+// is noted when the chain is answered if it is here already, or else the first time it is seen, which is its bootstrap:
+// that first change is the state the chain was read in, not a move.
+const CHAIN_MS = 10 * 60 * 1000;
+const chains = new Map(); // owner uri -> { at, answer: Promise, uris: Set of the chain's entries once answered }
+const chainSigs = new Map(); // a chain member's uri -> what of it a chain says (restricted, owner, participants)
+const chainSig = (n) => JSON.stringify([n.restricted, n.ownerUri, n.participants]);
+let chainsOf = null; // the client the chains were asked of
+function ownerChain(uri) {
+  if (chainsOf !== S.client) { chains.clear(); chainSigs.clear(); chainsOf = S.client; }
+  const hit = chains.get(uri);
+  if (hit && Date.now() - hit.at < CHAIN_MS) return hit.answer;
+  const kept = { at: Date.now(), uris: null };
+  const client = S.client;
+  kept.answer = client.graph.getOwnerChain(uri);
+  kept.answer.then((chain) => {
+    kept.uris = new Set((chain.entries || []).map((e) => e.uri));
+    for (const member of kept.uris) { const d = client.sync.getDocument(member); if (d && !chainSigs.has(member)) chainSigs.set(member, chainSig(readNode(d))); }
+  }, () => { if (chains.get(uri) === kept) chains.delete(uri); });
+  chains.set(uri, kept);
+  return kept.answer;
+}
+function forgetChains(uri, n) {
+  const sig = chainSig(n), was = chainSigs.get(uri);
+  if (was === sig) return;
+  const on = [...chains].filter(([key, kept]) => key === uri || (kept.uris && kept.uris.has(uri)));
+  if (!on.length) return;
+  chainSigs.set(uri, sig);
+  if (was !== undefined) for (const [key] of on) chains.delete(key);
 }
 async function audienceOwner(uri, id) {
   const d = await document(uri);
@@ -1388,7 +1423,7 @@ const ipc = {
     // the owners it reads are reads on demand, let go with the rest (releaseOnDemand); a row draws four people and a
     // count, so the organization's whole membership does not travel with every row
     forgetOwners(id); // this read says which owners the audience comes from now
-    const { people, ...audience } = await audienceMetadata(doc, S.me.userUri, S.client.graph, { subscribe: (uri) => audienceOwner(uri, id) });
+    const { people, ...audience } = await audienceMetadata(doc, S.me.userUri, { getOwnerChain: ownerChain }, { subscribe: (uri) => audienceOwner(uri, id) });
     return { ...taskMeta(doc), ...audience, ...(people ? { people: people.slice(0, 4), peopleCount: people.length } : {}), linkShared: await linkShared(id), watched: notifyOn(n, await creatorOf(id)) };
   }),
   // Access has native capability checks independent of the outliner's editable-body support.

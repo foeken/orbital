@@ -25,14 +25,17 @@ function createTransport({ baseUrl = 'https://home.tana.inc/platform', getAccess
   return createConnectTransport({ baseUrl, useBinaryFormat: true, fetch: authFetch });
 }
 
-// Every unary call made, by method ('ListEdges' → count), until takeCalls() hands them over and starts again: what
-// main logs once a minute, so the load this app puts on Tana can be read back (main/views.js logCalls).
+// Every call made, by method ('ListEdges' → count), until takeCalls() hands them over and starts again: what main logs
+// once a minute, so the load this app puts on Tana can be read back (main/views.js logCalls). The unary reads count
+// themselves here; sdk/sync.js counts each ServerSyncCommand by its command ('Sync.beginDocumentSync') and each
+// ServerSync stream it opens, which the log left out: a document retried every few seconds never showed in it.
 const calls = new Map();
+const count = (name) => { calls.set(name, (calls.get(name) || 0) + 1); };
 const takeCalls = () => { const out = Object.fromEntries(calls); calls.clear(); return out; };
 // One unary read on Tana's services: protobuf JSON in, protobuf JSON out (sdk/graph.js, history.js, search.js).
 const unary = async (client, service, name, params) => {
   const m = service.methods.find((x) => x.localName === name);
-  calls.set(m.name, (calls.get(m.name) || 0) + 1);
+  count(m.name);
   const call = () => client[name](fromJson(m.input, params || {}));
   let response;
   try { response = await call(); }
@@ -45,4 +48,4 @@ const unary = async (client, service, name, params) => {
   return toJson(m.output, response);
 };
 
-module.exports = { createTransport, unary, takeCalls };
+module.exports = { createTransport, unary, count, takeCalls };

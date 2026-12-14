@@ -9,7 +9,7 @@ const MOTION = (() => {
   const cs = typeof getComputedStyle === 'function' ? getComputedStyle(document.documentElement) : { getPropertyValue: () => '' }; // no stylesheet: the numbers it holds
   const ms = (name, d) => parseFloat(cs.getPropertyValue(name)) || d;
   const ease = (name) => cs.getPropertyValue('--ease-' + name).trim() || 'ease';
-  return { quick: ms('--dur-quick', 160), base: ms('--dur-base', 240), slow: ms('--dur-slow', 420), flash: ms('--dur-flash', 800), stagger: ms('--stagger', 30),
+  return { quick: ms('--dur-quick', 160), base: ms('--dur-base', 240), slow: ms('--dur-slow', 420), flash: ms('--dur-flash', 800), loop: ms('--dur-loop', 1400), stagger: ms('--stagger', 30),
     out: ease('out'), in: ease('in'), spring: ease('spring'), move: ease('move'), settle: ease('settle') };
 })();
 // A move answers a hand: a key or a press in the moment before. A reload, a live update or a page drawing itself is not
@@ -345,15 +345,22 @@ function popMention(key, uri) {
 // Instant: the context is made on the first press anywhere (starting one takes a moment, which the first tick used to
 // wait for), and a box plays it as the button goes down (early; renderer/render.js), a click being the release, a
 // tenth of a second later. The click's own call then leaves it, so it sounds once.
-let popCtx = null, poppedAt = -1e9;
+// A running context keeps the Mac's audio output open and renders silence for as long as it runs, so it is suspended
+// a second after its last sound (and after the first press makes it): resuming one is quick, making one is what was slow.
+let popCtx = null, poppedAt = -1e9, popRest = 0;
 const popContext = () => (typeof AudioContext === 'function' ? (popCtx ||= new AudioContext({ latencyHint: 'interactive' })) : null);
-addEventListener('pointerdown', () => { const c = popContext(); if (c && c.state === 'suspended') c.resume(); }, { capture: true, once: true });
+function popQuiet(ctx) {
+  clearTimeout(popRest);
+  popRest = setTimeout(() => { if (ctx.state === 'running') ctx.suspend(); }, 1000);
+}
+addEventListener('pointerdown', () => { const c = popContext(); if (c) popQuiet(c); }, { capture: true, once: true });
 function popSound(early = false) {
   if (!early && performance.now() - poppedAt < 600) return; // the press already played it
   if (early) poppedAt = performance.now();
   const ctx = popContext();
   if (!ctx) return;
   if (ctx.state === 'suspended') ctx.resume();
+  popQuiet(ctx);
   const t = ctx.currentTime;
   const note = (type, from, to, at, len, peak) => {
     const osc = ctx.createOscillator(), gain = ctx.createGain();
@@ -368,4 +375,20 @@ function popSound(early = false) {
   };
   note('sine', 420, 980, 0, 0.09, 0.35); // the pop, rising
   note('triangle', 1568, 1568, 0.06, 0.16, 0.07); // the ring, a G6, as the box fills
+}
+// A meeting recording on the Timeline sends a ring out of its marker (styles.css .rec-pulse) six times, counted from
+// when this page first drew it recording, and then the ring stays still. The class goes when the pulses end: a render
+// puts reused rows back with replaceChildren, which starts a CSS animation over, and a row built afresh joins them where
+// they have got to. Pulsing for as long as the call recorded redrew the page every frame, about 9% of a core in the
+// renderer and as much again in the GPU process for the whole meeting (2026-12-14).
+const REC_PULSES = 6;
+const recordingSince = new Map(); // meeting id -> when this page first drew it recording
+function recordingPulse(el, id, on) {
+  if (!on) { recordingSince.delete(id); return; } // a recording that starts again pulses again
+  if (!recordingSince.has(id)) recordingSince.set(id, performance.now());
+  const into = performance.now() - recordingSince.get(id);
+  if (into >= REC_PULSES * MOTION.loop) return;
+  el.classList.add('rec-pulse');
+  el.style.setProperty('--rec-into', -Math.round(into) + 'ms');
+  el.addEventListener('animationend', (e) => { if (e.animationName === 'rec-pulse') el.classList.remove('rec-pulse'); });
 }

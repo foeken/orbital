@@ -243,14 +243,14 @@ const withShims = (src) => {
   if (/\b(atHome|homeId|homeName|repairHome|setHome|goHome)\b/.test(src) && !/const homeId =/.test(src)) src = "globalThis.atHome ??= () => true; globalThis.homeId ??= () => 'library'; globalThis.homeName ??= () => 'Library'; globalThis.repairHome ??= () => {}; globalThis.setHome ??= () => {}; globalThis.goHome ??= () => {};\n" + src;
   // Motion (renderer/motion.js) is what no harness looks at: a slice that calls it gets moves that change nothing, and
   // the state change a move wraps runs at once, exactly as it does under reduced motion.
-  if (/\b(turnPage|foldRow|foldSection|showHide|rowsQuiet|dismissRow|settleEmpty|settling|motionBefore|motionAfter|armGlide|flash|flashAt|playOnce|rowFor|badgeMoved|popRead|popMention|popSound|swapPanel|menuMotion|crossfade|growFrom|play|MOTION|motionOK|stillPreferred)\b/.test(src) && !/function motionAfter\(/.test(src)) src = MOTION_SHIM + src;
+  if (/\b(turnPage|foldRow|foldSection|showHide|rowsQuiet|dismissRow|settleEmpty|settling|motionBefore|motionAfter|armGlide|flash|flashAt|playOnce|rowFor|badgeMoved|popRead|popMention|popSound|recordingPulse|swapPanel|menuMotion|crossfade|growFrom|play|MOTION|motionOK|stillPreferred)\b/.test(src) && !/function motionAfter\(/.test(src)) src = MOTION_SHIM + src;
   return /\b(renderSoon|patchMeta|iconNode|addIcon|hotkeyFor|hotkeyIds|comboOf|keyTitle|settleEnter)\b/.test(src) ? RENDER_SHIM + 'globalThis.settleEnter ??= () => {};\n' + src : src;
 };
 const MOTION_SHIM = 'globalThis.turnPage ??= (dir, update) => update(); globalThis.foldRow ??= (key, opening, done) => done(); globalThis.foldSection ??= (head, toggle) => toggle(); '
   + "globalThis.showHide ??= (el, show) => { el.hidden = !show; }; globalThis.rowsQuiet ??= false; "
   + 'globalThis.dismissRow ??= (el, kind, done) => done(); globalThis.settleEmpty ??= () => {}; globalThis.crossfade ??= (update) => update(); globalThis.motionBefore ??= () => null; globalThis.motionAfter ??= () => {}; '
   + 'globalThis.armGlide ??= () => {}; globalThis.flash ??= () => {}; globalThis.flashAt ??= () => {}; globalThis.playOnce ??= () => {}; globalThis.rowFor ??= () => null; globalThis.badgeMoved ??= () => {}; '
-  + 'globalThis.popRead ??= () => {}; globalThis.popMention ??= () => {}; globalThis.popSound ??= () => {}; globalThis.swapPanel ??= () => {}; globalThis.menuMotion ??= () => {}; globalThis.growFrom ??= async () => {}; globalThis.play ??= async () => {}; '
+  + 'globalThis.popRead ??= () => {}; globalThis.popMention ??= () => {}; globalThis.popSound ??= () => {}; globalThis.recordingPulse ??= () => {}; globalThis.swapPanel ??= () => {}; globalThis.menuMotion ??= () => {}; globalThis.growFrom ??= async () => {}; globalThis.play ??= async () => {}; '
   + 'globalThis.settling ??= () => 0; globalThis.MOTION ??= {}; globalThis.motionOK ??= () => false; globalThis.stillPreferred ??= () => true;\n';
 function functionSource(name) {
   return withShims(rendererFunction(name));
@@ -8792,6 +8792,76 @@ function runDefaultViewNameCheck() {
   console.log('ok  the Work View reads as the Default View, saved before the rename or not');
 }
 checks.push(runDefaultViewNameCheck);
+// The checkbox pop's audio context (renderer/motion.js) sleeps a second after the first press makes it and a second after
+// each sound: left running, it kept the Mac's audio output open from the first click on, and the page at a few percent
+// of a core while nothing happened (2026-12-14).
+function runPopSoundRestsCheck() {
+  const log = [];
+  const pop = vm.runInNewContext(`
+    const timers = new Map(); let next = 0;
+    const setTimeout = (fn, ms) => { timers.set(++next, fn); return next; };
+    const clearTimeout = (id) => { timers.delete(id); };
+    const listeners = {}, addEventListener = (type, fn) => { listeners[type] = fn; };
+    const performance = { now: () => 1e6 };
+    const param = () => ({ setValueAtTime() {}, exponentialRampToValueAtTime() {} });
+    class AudioContext {
+      constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {}; log.push('made'); }
+      suspend() { this.state = 'suspended'; log.push('suspend'); }
+      resume() { this.state = 'running'; log.push('resume'); }
+      createOscillator() { return { frequency: param(), connect: (to) => to, start() {}, stop() {} }; }
+      createGain() { return { gain: param(), connect: (to) => to }; }
+    }
+    ${sourceBetween('let popCtx', 'function popSound(')}
+    ${rendererFunction('popSound')}
+    const later = () => { const due = [...timers.values()]; timers.clear(); due.forEach((fn) => fn()); };
+    ({ press: () => listeners.pointerdown(), popSound, later, state: () => popCtx && popCtx.state });
+  `, { log });
+  pop.press();
+  assert.equal(pop.state(), 'running', 'the first press makes the context, so the first tick does not wait for it');
+  pop.later();
+  assert.equal(pop.state(), 'suspended', 'and it sleeps a second later when nothing played');
+  pop.popSound(true);
+  assert.equal(pop.state(), 'running', 'a tick wakes it');
+  pop.later();
+  assert.equal(pop.state(), 'suspended', 'and it sleeps again after the sound');
+  assert.deepEqual(plain(log), ['made', 'suspend', 'resume', 'suspend']);
+  console.log('ok  the checkbox sound lets the audio output sleep between ticks');
+}
+checks.push(runPopSoundRestsCheck);
+// A recording meeting's ring on the Timeline (renderer/motion.js recordingPulse) pulses six times from when the page first
+// drew it, and a row put back or built afresh by a later render does not start them over: looped, it redrew the page
+// every frame for as long as the call recorded (2026-12-14).
+function runRecordingPulseCheck() {
+  const pulse = vm.runInNewContext(`
+    let now = 1000;
+    const performance = { now: () => now };
+    const MOTION = { loop: 1400 };
+    const row = () => { const classes = new Set(), props = {}, ends = []; return { classes, props, end: () => ends.forEach((fn) => fn({ animationName: 'rec-pulse' })),
+      classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) }, style: { setProperty: (k, v) => { props[k] = v; } }, addEventListener: (type, fn) => { if (type === 'animationend') ends.push(fn); } }; };
+    ${sourceBetween('const REC_PULSES', 'function recordingPulse(')}
+    ${rendererFunction('recordingPulse')}
+    ({ row, recordingPulse, at: (t) => { now = t; } });
+  `);
+  const first = pulse.row();
+  pulse.recordingPulse(first, 'tana:event:m', true);
+  assert.ok(first.classes.has('rec-pulse') && first.props['--rec-into'] === '0ms', 'a meeting first drawn recording pulses from the start');
+  pulse.at(4000);
+  const rebuilt = pulse.row();
+  pulse.recordingPulse(rebuilt, 'tana:event:m', true);
+  assert.equal(rebuilt.props['--rec-into'], '-3000ms', 'a row built afresh joins the pulses three seconds in, where they have got to');
+  first.end();
+  assert.ok(!first.classes.has('rec-pulse'), 'the pulses ended, the class goes, so putting the row back does not start them over');
+  pulse.at(1000 + 6 * 1400);
+  const later = pulse.row();
+  pulse.recordingPulse(later, 'tana:event:m', true);
+  assert.ok(!later.classes.has('rec-pulse'), 'after six pulses a row built afresh shows the ring still');
+  pulse.recordingPulse(pulse.row(), 'tana:event:m', false);
+  const again = pulse.row();
+  pulse.recordingPulse(again, 'tana:event:m', true);
+  assert.ok(again.classes.has('rec-pulse'), 'a recording that stops and starts again pulses again');
+  console.log('ok  a recording meeting pulses six times, not for as long as it records');
+}
+checks.push(runRecordingPulseCheck);
 
 Promise.allSettled(checks.map((check) => Promise.resolve().then(check))).then((results) => {
   const failures = results.filter((result) => result.status === 'rejected').map((result) => result.reason);

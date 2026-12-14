@@ -7,6 +7,7 @@ const { create } = require('@bufbuild/protobuf');
 const { VersionVector } = require('loro-crdt');
 const { SyncService, message } = require('./proto/descriptors');
 const { Document } = require('./document');
+const { count } = require('./transport');
 
 const RequestSchema = message('sync', 'ServerSyncRequest');
 const CommandSchema = message('sync', 'ServerSyncCommandRequest');
@@ -18,6 +19,11 @@ const HANDSHAKE_MS = 15000, BOOTSTRAP_MS = 30000, STABLE_MS = 15000, BATCH_MS = 
 const FORCED_RECONNECT_MS = 60000; // at most one reconnect a minute for a bootstrap Tana says has no stream (_bootstrap)
 // A bootstrap answering unavailable is retried while under 60 s or under 5 attempts, as Tana's (#J); then it stops.
 const UNAVAILABLE_MS = 60000, UNAVAILABLE_ATTEMPTS = 5;
+// A document with nothing of it here that is still unavailable after that budget keeps being asked for, since whoever
+// subscribed is waiting on it, but at a slower pace each round: 15–30 s, then doubling up to 5 min. At the budget's own
+// pace two such documents were asked for every 2.5–5 s for as long as the stream stayed up, attempt 54 within ten
+// minutes and none of it in the call log (2026-12-14). A reconnect or a subscribe asks again at once.
+const SLOW_RETRY_MS = 30000, SLOW_RETRY_MAX_MS = 300000;
 
 const code = (e) => ConnectError.from(e).code;
 // Tana's gateway refuses a body over its size limit with a bare HTTP 413, which Connect calls [unknown]. The same bytes
@@ -171,7 +177,8 @@ class SyncConnection extends EventEmitter {
       // drain ends here, so the bootstrap goes back to retrying rather than stopping after its one attempt.
       entry.releasing = false;
       if (entry.drain) { entry.drain.resolve(); entry.drain = null; }
-      if (entry.state === 'paused' && this.connected) this._bootstrap(entry); // asking again resumes, like Tana's retryRequest
+      // asking again resumes, like Tana's retryRequest; a document waiting out a slow retry is asked for now too
+      if ((entry.state === 'paused' || entry.slowRetry) && this.connected) this._bootstrap(entry);
     }
     return entry.ready.promise;
   }
@@ -235,6 +242,7 @@ class SyncConnection extends EventEmitter {
       let watchdog = null, connectedAt = 0;
       try {
         const req = create(RequestSchema, { orgId: this.orgId, peer: { peerId: this.peerId, ephemeral: !this.storageId, storageId: this.storageId } });
+        count('ServerSync');
         const it = this.client.serverSync(req, { signal: ac.signal })[Symbol.asyncIterator]();
         const first = await timeout(it.next(), HANDSHAKE_MS, 'sync connect handshake timed out');
         if (first.done || first.value.responseUnion.case !== 'peer') throw new Error('Expected peer info as first ServerSync frame');
@@ -372,12 +380,14 @@ class SyncConnection extends EventEmitter {
   async _bootstrap(entry, delayed = false) {
     const gen = ++entry.gen;
     const stale = () => gen !== entry.gen || this.closed || !this.connected;
-    let misses = 0, firstMiss = 0;
+    let misses = 0, firstMiss = 0, rounds = 0; // rounds: unavailable budgets used up by a document with nothing here
     try {
       for (let attempt = delayed ? 1 : 0; ; attempt++) {
         if (attempt > 0 && entry.drain) return; // a draining document gets one bootstrap, no retry
-        if (attempt > 0) await sleep(entry.resyncs >= 6 ? 30000 : jitter(500, 5000, 2, attempt - 1));
+        entry.slowRetry = attempt > 0 && rounds > 0; // what subscribe() wakes (above)
+        if (attempt > 0) await sleep(entry.resyncs >= 6 ? 30000 : rounds ? jitter(SLOW_RETRY_MS, SLOW_RETRY_MAX_MS, 2, rounds - 1) : jitter(500, 5000, 2, attempt - 1));
         if (stale()) return;
+        entry.slowRetry = false;
         entry.state = 'bootstrapping';
         entry.sessionId = null;
         try {
@@ -404,7 +414,8 @@ class SyncConnection extends EventEmitter {
             // Cold MISSING: the id does not exist. Warm UNAVAILABLE: Tana pauses until the transport reconnects (or, here, a subscribe).
             if (status === 'missing') return this._detach(entry, new Error('document not found: ' + entry.id));
             if (!entry.document.loro.oplogVersion().length() && !entry.queue.length) {
-              firstMiss = 0; misses = 0; entry.state = 'retrying';
+              firstMiss = 0; misses = 0; rounds++; entry.state = 'retrying';
+              if (rounds === 1) this.logger.warn('sync: ' + entry.id + ' still unavailable after ' + UNAVAILABLE_ATTEMPTS + ' attempts, asked for again more slowly');
               continue;
             }
             entry.state = 'paused';
@@ -528,6 +539,7 @@ class SyncConnection extends EventEmitter {
   }
 
   _command(commandUnion, timeoutMs = 15000) {
+    count('Sync.' + commandUnion.case);
     return this.client.serverSyncCommand(create(CommandSchema, { orgId: this.orgId, peerId: this.peerId, commandUnion }), { timeoutMs });
   }
 

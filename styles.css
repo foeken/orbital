@@ -576,7 +576,8 @@ html.links .app { display: none; }
 .node.tl-recording > .line > .bullet.icon svg, .node.tl-recording > .line > .bullet.icon:hover svg { background: transparent; }
 .node.tl-recording > .line > .bullet.icon::before { display: block; left: 0; top: 3px; width: 18px; height: 18px; z-index: -2; background: #fff; box-shadow: none; }
 .node.tl-recording > .line > .bullet::after { content: ''; position: absolute; left: 0; top: 3px; width: 18px; height: 18px; z-index: -1; border-radius: 50%; background: #0090ff; opacity: .25; }
-@media (prefers-reduced-motion: no-preference) { .node.tl-recording > .line > .bullet::after { animation: rec-pulse var(--dur-loop) ease-out infinite; } }
+/* six pulses from when the page first drew it recording, then the ring stays (renderer/motion.js recordingPulse) */
+@media (prefers-reduced-motion: no-preference) { .node.tl-recording.rec-pulse > .line > .bullet::after { animation: rec-pulse var(--dur-loop) ease-out 6 var(--rec-into, 0ms); } }
 .node.tl > .line > .body { margin-left: 11px; } /* room between the rail and what happened: 16px with the body padding */
 .tl-detail { margin: 18px 0 -6px 8px; /* placed as the tasks a group lists are: its edge in line with their checkboxes, 20px under the line above, 25px over the next entry */ padding: 6px 12px; max-width: 640px; border-left: 3px solid #dcdcdc; border-radius: 0 6px 6px 0; background: #f6f6f6; color: #555; font-size: 15px; line-height: 21px; }
 .tl-detail strong { display: block; color: #333; font-weight: 600; }
