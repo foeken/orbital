@@ -7774,38 +7774,22 @@ async function main() {
       sync.connected = true;
       sync.docs.delete(WARM);
     }
-    // Cold unavailable is not the recoverable warm-session pause: without local state to protect, a subscribe keeps
-    // retrying instead of parking in paused until somebody asks again.
+    // Cold unavailable, a document with nothing of it here that Tana keeps calling unavailable (a deleted one an old
+    // agent task still named): given up after the same budget, and whoever asked hears it failed. Retried without end, two
+    // of them were asked for every 2.5–5 s for as long as the stream stayed up (2026-12-14).
     const COLD = 'tana:text:' + ulid();
-    const coldEntry = { id: COLD, document: new Document(COLD, { peerId: '4253' }), sessionId: null, state: 'new', gen: 0, queue: [], inflight: false, timer: null, resyncs: 0, liveSince: 0, ready: { resolve() {}, reject() {} }, complete: null };
-    let coldTries = 0;
-    // The pauses between its attempts are recorded, and one long enough to be the slow retry is held, as the wait it is.
-    const delays = [], held = [], cut = global.setTimeout;
+    let coldTries = 0, coldError = null;
+    const coldEntry = { id: COLD, document: new Document(COLD, { peerId: '4253' }), sessionId: null, state: 'new', gen: 0, queue: [], inflight: false, timer: null, resyncs: 0, liveSince: 0, ready: { resolve() {}, reject(e) { coldError = e; } }, complete: null, onChange() {}, onLocal() {} };
     sync.docs.set(COLD, coldEntry);
     try {
       sync.connected = true;
-      global.setTimeout = (fn, ms, ...a) => {
-        if (!(ms >= 200)) return backoffTimeout(fn, ms, ...a); // the fake stream's heartbeat watchdog keeps its time
-        delays.push(ms);
-        if (ms >= 6000) { held.push(fn); return { unref() {} }; }
-        return backoffTimeout(fn, 0, ...a);
-      };
-      sync._bootstrapOnce = async () => { coldTries++; skew += 20000; return 'unavailable'; };
-      const first = sync._bootstrap(coldEntry);
-      while (!held.length && coldTries < 10) await new Promise((r) => backoffTimeout(r, 0));
-      assert.equal(coldTries, 5, 'a cold unavailable uses up one budget at its own pace');
-      assert.ok(delays.length === 5 && delays.slice(0, 4).every((ms) => ms < 6000) && delays[4] >= 15000 && delays[4] <= 30000,
-        'and then waits 15 to 30 s before asking again, where it asked every 2.5 to 5 s for as long as the stream stayed up: ' + delays);
-      assert.equal(coldEntry.state, 'retrying', 'and never parks itself in paused');
-      assert.ok(warns.some((w) => w.includes(COLD) && /more slowly/.test(w)), 'which the log says');
-      sync._bootstrapOnce = async () => { coldTries++; sync.connected = false; return 'unavailable'; };
-      sync.subscribe(COLD); // somebody asks for it
-      assert.equal(coldTries, 6, 'a subscribe asks again at once, without waiting the slow retry out');
-      held.forEach((fn) => fn()); await first; // the slow wait ends and finds itself replaced
-      await new Promise((r) => backoffTimeout(r, 20)); // and the new run, its stream gone, stops too
-      assert.equal(coldTries, 6, 'and the wait it replaced asks nothing more');
+      sync._bootstrapOnce = async () => { coldTries++; skew += 20000; if (coldTries >= 20) sync.connected = false; return 'unavailable'; };
+      await sync._bootstrap(coldEntry);
+      assert.equal(coldTries, 5, 'five attempts over 60 s, then no more');
+      assert.match(String(coldError && coldError.message), /document unavailable/, 'and the subscribe is told it failed');
+      assert.ok(!sync.docs.has(COLD), 'nor is it asked for again on the next connection');
+      assert.ok(warns.some((w) => w.includes(COLD) && /given up/.test(w)), 'which the log says');
     } finally {
-      global.setTimeout = cut;
       sync._bootstrapOnce = savedBootstrapOnce;
       sync.connected = true;
       sync.docs.delete(COLD);
