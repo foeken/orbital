@@ -171,7 +171,10 @@ Status handling (`NTe`, `rTe` warm, `aTe` cold):
   then the warm session pauses as `unavailable` ("Warm bootstrap gave up after budget — document unavailable (recoverable)"). A
   paused `unavailable` (or `disconnected`) session is restarted, budget reset, when the transport reports `connected` again
   (`(e?.type==='disconnected'||e?.type==='unavailable')&&(this.#q(),this.#I())`); bootstrap-complete resets it too. The SDK
-  pauses the same way and also resumes on the next `subscribe(id)`, standing in for Tana's `repo.retryRequest`.
+  pauses the same way and also resumes on the next `subscribe(id)`, standing in for Tana's `repo.retryRequest`. A document
+  with nothing of it local (no oplog, nothing queued) has nothing a pause would keep: the SDK detaches it after the budget and
+  rejects its subscribe with "document unavailable", and the next `subscribe(id)` starts a new budget. It used to retry
+  such a document without end; two deleted ones were asked for every 2.5–5 s for as long as the stream stayed up (2026-12-14).
 * Connect `PermissionDenied` on this call -> `permission-denied`, no retry, doc evicted. `FailedPrecondition` containing
   `system-doc-discard-local` -> discard the local copy and re-request.
 

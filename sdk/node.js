@@ -251,7 +251,10 @@ async function audienceMetadata(document, userUri, graph, sync) {
   // Native setAudienceRule('inherit') deletes restricted; absence also inherits.
   if (direct.restricted !== false && direct.restricted !== undefined) return { audience: 'unknown' };
   try {
-    const chain = await graph.getOwnerChain(document.id);
+    // The owner's chain, not the document's: the document's own entry is left out below anyway, and documents in one
+    // place share one, which a caller can keep (main/documents.js ownerChain). Unowned (the Library), it is its own.
+    const ownerUri = readNode(document).ownerUri;
+    const chain = await graph.getOwnerChain(typeof ownerUri === 'string' && ownerUri ? ownerUri : document.id);
     const owners = (chain.entries || []).filter(e => e.uri !== document.id), at = owners.findIndex(e => e.restricted === true);
     const boundary = owners[at];
     if (boundary) {

@@ -1835,6 +1835,13 @@ async function main() {
     assert.deepEqual(await audienceMetadata(doc(false,meOnly),ME,graph,{subscribe:async()=>doc(true,shared)}), {audience:'space',audienceSpace:{uri:'tana:space:boundary'},people:[ME,SAMU]});
     assert.deepEqual(await audienceMetadata(doc(true,meOnly),ME), {audience:'only-me',people:[ME]});
     assert.deepEqual(await audienceMetadata(doc(false,meOnly),ME,graph,{subscribe:async()=>{throw new Error('unavailable');}}), {audience:'unknown'});
+    // The chain asked for is the owner's, which every document in that place shares (main/documents.js ownerChain keeps
+    // one per owner): asked per document, a launch made 142 GetOwnerChain calls for one screen of rows (2026-12-14).
+    const chainAsked = [], askedGraph = { getOwnerChain: async (id) => { chainAsked.push(id); return graph.getOwnerChain(id); } };
+    const owned = { id: DOC, data: { toJSON: () => ({ restricted: false, participants: meOnly, ownerUri: 'tana:space:owner' }) } };
+    await audienceMetadata(owned, ME, askedGraph, { subscribe: async () => doc(true, shared) });
+    await audienceMetadata(doc(false, meOnly), ME, askedGraph, { subscribe: async () => doc(true, shared) });
+    assert.deepEqual(chainAsked, ['tana:space:owner', DOC], 'an owned document asks for its owner\'s chain, an unowned one for its own');
     // #93: an inherited boundary is as determinate as a direct one. Verified against real data: tasks inside a
     // private meeting, meetings with an external guest, and documents whose only boundary is the organization.
     const EVENT = 'tana:event:01examplen0000000000000000', ORGDOC = 'tana:org:01examplel0000000000000000';
@@ -3565,6 +3572,32 @@ async function main() {
     console.log('ok  agent assignment: stored in settings, off the document, subscribed while assigned');
   }
 
+  // A handed-over node Tana no longer has is let go of (main/documents.js forgetGoneAgent): a deleted node a stored agent task
+  // still named was subscribed on every launch and used up a whole unavailable budget each time (2026-12-14). Only once the
+  // graph agrees there is no such node, and only for a failure that says the document is missing.
+  {
+    const backend = mainHelpers(), cache = require('../db'); cache.open(':memory:');
+    const settings = backend.settings, GONE = 'tana:text:' + ulid(), ALIVE = 'tana:text:' + ulid(), THREAD = '01a0b355-2197-7311-b576-ff4bd9c8901e';
+    let graphDown = false;
+    backend.testRuntime({ me: { userUri: ME }, client: { graph: { listNodes: async (p) => { if (graphDown) throw new Error('unavailable'); return { nodes: (p.nodeIds || []).filter((id) => id === ALIVE).map((id) => ({ id })) }; } } } });
+    settings.set('codex', [GONE, ALIVE]);
+    settings.set('codexPrompt', { [GONE]: 'Do the gone thing', [ALIVE]: 'Do the live thing' });
+    settings.set('codexTask', { [GONE]: { agent: 'codex', taskId: THREAD }, [ALIVE]: { agent: 'codex', taskId: THREAD } });
+    const unavailable = (id) => new Error('document unavailable: ' + id);
+    assert.equal(await backend.forgetGoneAgent(GONE, new Error('the operation timed out')), false, 'a failure that is not a missing document drops nothing');
+    graphDown = true;
+    await assert.rejects(backend.forgetGoneAgent(GONE, unavailable(GONE)), /unavailable/, 'nor does one the graph cannot confirm');
+    graphDown = false;
+    assert.equal(await backend.forgetGoneAgent(ALIVE, unavailable(ALIVE)), false, 'a node the graph still has keeps its task, whatever its subscribe said');
+    assert.deepEqual(settings.get('codex'), [GONE, ALIVE], 'so far nothing is let go');
+    assert.equal(await backend.forgetGoneAgent(GONE, unavailable(GONE)), true);
+    assert.deepEqual([settings.get('codex'), Object.keys(settings.get('codexPrompt')), Object.keys(settings.get('codexTask'))], [[ALIVE], [ALIVE], [ALIVE]],
+      'a node the graph has no more lets go of its mark, its request and its task link, and the next launch does not ask for it');
+    assert.equal(await backend.forgetGoneAgent('tana:text:' + ulid(), unavailable('x')), false, 'a node no agent was handed is not this one\'s to touch');
+    for (const key of ['codex', 'codexPrompt', 'codexTask']) settings.set(key, undefined);
+    console.log('ok  a handed-over node Tana no longer has lets go of its agent task');
+  }
+
   // Which agents there are, which are on, and which task each node became (main/agent.js).
   {
     const backend = mainHelpers(), cache = require('../db'); cache.open(':memory:');
@@ -4203,6 +4236,46 @@ async function main() {
     await backend.handlers.get('view:list')(null, 'library');
     assert.ok(unsubscribed.includes(org.id), 'the organization it read is let go with the older reads');
     console.log('ok  a row\'s audience: four people and a count, and the owners it read are reads on demand');
+  }
+
+  // The rows in one place share its owner chain: doc:taskMeta asks Tana for it once, not once per row (a launch asked 142
+  // times and a page reload 83, 2026-12-14), and asks again only once a document on it moves or changes who may open it.
+  {
+    const backend = mainHelpers(), cache = require('../db'); cache.open(':memory:');
+    const docs = new Map(), asked = [];
+    const org = new Document('tana:org:' + ulid()), space = new Document('tana:space:' + ulid());
+    org.transact((l) => l.getMap('data').set('memberUserProfileDocUris', { m0: ME }));
+    space.transact((l) => { initDocument(l, 'A place', ME); l.getMap('data').delete('restricted'); });
+    for (const d of [org, space]) docs.set(d.id, d);
+    const make = (title) => { const d = new Document('tana:text:' + ulid()); d.transact((l) => { initDocument(l, title, ME); l.getMap('data').delete('restricted'); l.getMap('data').set('ownerUri', space.id); }); docs.set(d.id, d); return d.id; };
+    const rows = [make('First'), make('Second'), make('Third')];
+    backend.testRuntime({ me: { userUri: ME }, activeView: 'library', win: { isDestroyed: () => false, webContents: { send: () => {} } }, client: {
+      sync: { subscribe: async (id) => docs.get(id) || null, getDocument: (id) => docs.get(id), unsubscribe: async () => {} },
+      graph: { listNodes: async (p) => ({ nodes: p.nodeIds ? p.nodeIds.map((id) => ({ id })) : [] }),
+        getOwnerChain: async (id) => { asked.push(id); return { entries: [{ uri: space.id, restricted: false, accessible: true }, { uri: org.id, restricted: true, accessible: true }], effectivelyRestricted: true }; } },
+    } });
+    const read = async (id) => {
+      const meta = backend.handlers.get('doc:taskMeta')(null, id);
+      while (!backend.timers.length) await new Promise(setImmediate); // the link-share lookup is batched on a timer, run here by hand
+      backend.timers.shift().fn();
+      return meta;
+    };
+    assert.equal((await read(rows[0])).audience, 'everyone');
+    assert.equal((await read(rows[1])).audience, 'everyone');
+    assert.deepEqual(asked, [space.id], 'two rows in one place ask for its chain once');
+    space.transact((l) => l.getMap('data').set('title', 'A renamed place')); backend.onChange(space.id, { origin: 'remote' });
+    await read(rows[2]);
+    assert.equal(asked.length, 1, 'a change that moves nothing on the chain keeps it');
+    space.transact((l) => l.getMap('data').set('ownerUri', 'tana:space:' + ulid())); backend.onChange(space.id, { origin: 'remote' });
+    await read(rows[0]);
+    assert.equal(asked.length, 2, 'the place moving elsewhere asks for it again');
+    org.transact((l) => l.getMap('data').set('restricted', true)); backend.onChange(org.id, { origin: 'remote' });
+    await read(rows[1]);
+    assert.equal(asked.length, 3, 'and so does a change to who may open a place further up');
+    backend.testRuntime({ me: { userUri: ME }, activeView: 'library', win: { isDestroyed: () => false, webContents: { send: () => {} } }, client: { ...backend.S.client } }); // another login
+    await read(rows[2]);
+    assert.equal(asked.length, 4, 'a new login asks for its own');
+    console.log('ok  the rows in one place ask Tana for its owner chain once');
   }
 
   // A change to what the rows are built from — a type's icon or colour — refreshes after it. A refresh already running
@@ -7693,6 +7766,8 @@ async function main() {
   Date.now = () => realNow() + skew;
   server.onUnavailable = () => { skew += 20000; };
   server.unavailable.add(UNAV);
+  const { takeCalls } = require('../sdk/transport');
+  takeCalls(); // what came before this is not this check's
   try {
     const pending = sync.subscribe(UNAV, (l) => initDocument(l, 'waiting for the server', ME));
     await new Promise((r) => backoffTimeout(r, 300));
@@ -7704,6 +7779,8 @@ async function main() {
     server.unavailable.delete(UNAV);
     sync.subscribe(UNAV);
     assert.equal(readNode(await pending).title, 'waiting for the server', 'a subscribe resumes the paused document');
+    // The call log counts what the stream does too: those six bootstraps were in no minute of it before (2026-12-14).
+    assert.ok(takeCalls()['Sync.beginDocumentSync'] >= 6, 'each bootstrap is counted in the call log');
     // A warm create that still gets MISSING is not "document not found": queued local state means the create path
     // still has something to send, so Tana keeps retrying instead of exhausting the cold-missing budget.
     const WARM = 'tana:text:' + ulid();
@@ -7723,18 +7800,21 @@ async function main() {
       sync.connected = true;
       sync.docs.delete(WARM);
     }
-    // Cold unavailable is not the recoverable warm-session pause: without local state to protect, a subscribe keeps
-    // retrying instead of parking in paused until somebody asks again.
+    // Cold unavailable, a document with nothing of it here that Tana keeps calling unavailable (a deleted one an old
+    // agent task still named): given up after the same budget, and whoever asked hears it failed. Retried without end, two
+    // of them were asked for every 2.5–5 s for as long as the stream stayed up (2026-12-14).
     const COLD = 'tana:text:' + ulid();
-    const coldEntry = { id: COLD, document: new Document(COLD, { peerId: '4253' }), sessionId: null, state: 'new', gen: 0, queue: [], inflight: false, timer: null, resyncs: 0, liveSince: 0, ready: { resolve() {}, reject() {} }, complete: null };
-    let coldTries = 0;
+    let coldTries = 0, coldError = null;
+    const coldEntry = { id: COLD, document: new Document(COLD, { peerId: '4253' }), sessionId: null, state: 'new', gen: 0, queue: [], inflight: false, timer: null, resyncs: 0, liveSince: 0, ready: { resolve() {}, reject(e) { coldError = e; } }, complete: null, onChange() {}, onLocal() {} };
     sync.docs.set(COLD, coldEntry);
     try {
       sync.connected = true;
-      sync._bootstrapOnce = async () => { coldTries++; skew += 20000; if (coldTries >= 6) sync.connected = false; return 'unavailable'; };
+      sync._bootstrapOnce = async () => { coldTries++; skew += 20000; if (coldTries >= 20) sync.connected = false; return 'unavailable'; };
       await sync._bootstrap(coldEntry);
-      assert.equal(coldTries, 6, 'a cold unavailable keeps retrying past one budget window');
-      assert.equal(coldEntry.state, 'retrying', 'and never parks itself in paused');
+      assert.equal(coldTries, 5, 'five attempts over 60 s, then no more');
+      assert.match(String(coldError && coldError.message), /document unavailable/, 'and the subscribe is told it failed');
+      assert.ok(!sync.docs.has(COLD), 'nor is it asked for again on the next connection');
+      assert.ok(warns.some((w) => w.includes(COLD) && /given up/.test(w)), 'which the log says');
     } finally {
       sync._bootstrapOnce = savedBootstrapOnce;
       sync.connected = true;

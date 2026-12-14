@@ -7,6 +7,7 @@ const { create } = require('@bufbuild/protobuf');
 const { VersionVector } = require('loro-crdt');
 const { SyncService, message } = require('./proto/descriptors');
 const { Document } = require('./document');
+const { count } = require('./transport');
 
 const RequestSchema = message('sync', 'ServerSyncRequest');
 const CommandSchema = message('sync', 'ServerSyncCommandRequest');
@@ -235,6 +236,7 @@ class SyncConnection extends EventEmitter {
       let watchdog = null, connectedAt = 0;
       try {
         const req = create(RequestSchema, { orgId: this.orgId, peer: { peerId: this.peerId, ephemeral: !this.storageId, storageId: this.storageId } });
+        count('ServerSync');
         const it = this.client.serverSync(req, { signal: ac.signal })[Symbol.asyncIterator]();
         const first = await timeout(it.next(), HANDSHAKE_MS, 'sync connect handshake timed out');
         if (first.done || first.value.responseUnion.case !== 'peer') throw new Error('Expected peer info as first ServerSync frame');
@@ -403,9 +405,12 @@ class SyncConnection extends EventEmitter {
           if (++misses >= UNAVAILABLE_ATTEMPTS && Date.now() - firstMiss >= UNAVAILABLE_MS) {
             // Cold MISSING: the id does not exist. Warm UNAVAILABLE: Tana pauses until the transport reconnects (or, here, a subscribe).
             if (status === 'missing') return this._detach(entry, new Error('document not found: ' + entry.id));
+            // Nothing of it here, so nothing to keep for a later connection: given up, and whoever asked hears it failed;
+            // asking again starts a new budget. Retried without end, two deleted documents (an old agent task among them)
+            // were asked for every 2.5–5 s for as long as the stream stayed up, none of it in the call log (2026-12-14).
             if (!entry.document.loro.oplogVersion().length() && !entry.queue.length) {
-              firstMiss = 0; misses = 0; entry.state = 'retrying';
-              continue;
+              this.logger.warn('sync: ' + entry.id + ' still unavailable after ' + misses + ' attempts, given up');
+              return this._detach(entry, new Error('document unavailable: ' + entry.id));
             }
             entry.state = 'paused';
             return this.logger.warn('sync: ' + entry.id + ' still unavailable after ' + misses + ' attempts, paused until the next connection');
@@ -528,6 +533,7 @@ class SyncConnection extends EventEmitter {
   }
 
   _command(commandUnion, timeoutMs = 15000) {
+    count('Sync.' + commandUnion.case);
     return this.client.serverSyncCommand(create(CommandSchema, { orgId: this.orgId, peerId: this.peerId, commandUnion }), { timeoutMs });
   }
 
